@@ -723,6 +723,11 @@ if valid_input:
     out_col1, out_col2 = st.columns(2)
     with out_col1:
         st.subheader("📄 YAML Configuration")
+        # Caller (encoding) without a static IP goes to a different YAML
+        if app_mode == "Caller (encoding)" and not has_static_ip:
+            repo_urls = [
+                "https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-gpu-wus2/values.yaml"
+            ]
         if len(repo_urls) == 1:
             st.markdown(f"🔗 **YAML URL:** [{repo_urls[0]}]({repo_urls[0]})")
         else:
