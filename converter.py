@@ -7,6 +7,7 @@ import streamlit.components.v1 as components
 st.set_page_config(page_title="Wowza Interlaced Converter", layout="wide")
 
 STATIC_IP = "20.98.207.73"
+STATIC_IP_ENCODING = "20.83.96.60"
 
 
 def _ip_with_copy_button(ip: str) -> None:
@@ -255,7 +256,7 @@ with col1:
         with static_check_col:
             has_static_ip = st.checkbox("Static IP")
         with static_ip_col:
-            _ip_with_copy_button(STATIC_IP)
+            _ip_with_copy_button(STATIC_IP_ENCODING if app_mode == "Caller (encoding)" else STATIC_IP)
 
         for i in range(endpoint_count):
             container = st.expander(f"Endpoint {i + 1}", expanded=True) if endpoint_count > 1 else st.container()
