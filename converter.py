@@ -1,5 +1,6 @@
 import json
 import re
+import time
 
 import requests
 import streamlit as st
@@ -34,6 +35,88 @@ def _ip_with_copy_button(ip: str) -> None:
     )
 
 
+# --- GITHUB LOGIN ---
+# Client ID of the GitHub App used for the login (device flow). It is not a secret.
+# Never put a client secret or a token in this file, the repo is public.
+GITHUB_APP_CLIENT_ID = ""
+
+
+def _github_login_post(path, **data):
+    response = requests.post(
+        f"https://github.com/login/{path}",
+        data={"client_id": GITHUB_APP_CLIENT_ID, **data},
+        headers={"Accept": "application/json"},
+        timeout=15,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+@st.fragment(run_every=2)
+def _github_wait_for_login():
+    """Shows the one-time code, and checks in the background if the user approved it."""
+    login = st.session_state.get("github_login")
+    if not login:
+        return
+    st.markdown("**1.** Copy this code")
+    st.code(login["user_code"], language="text")
+    st.markdown("**2.** Open GitHub, paste the code and approve. This page continues by itself.")
+    st.link_button("Open GitHub", login["verification_uri"], type="primary")
+    if st.button("Cancel login"):
+        st.session_state.pop("github_login", None)
+        st.rerun()
+
+    if time.time() < login["next_check"]:
+        return
+    try:
+        result = _github_login_post(
+            "oauth/access_token",
+            device_code=login["device_code"],
+            grant_type="urn:ietf:params:oauth:grant-type:device_code",
+        )
+    except requests.RequestException:
+        result = {"error": "authorization_pending"}  # network hiccup, try again on the next check
+    if result.get("access_token"):
+        st.session_state["github_token"] = result["access_token"]
+    elif result.get("error") in ("authorization_pending", "slow_down"):
+        if result["error"] == "slow_down":
+            login["interval"] = max(result.get("interval", 0), login["interval"] + 5)
+        login["next_check"] = time.time() + login["interval"]
+        return
+    else:
+        print(f"GitHub login failed: {result.get('error')}")
+        st.session_state["github_login_error"] = (
+            "The login was cancelled on GitHub."
+            if result.get("error") == "access_denied"
+            else "The code expired or the login failed. Please try again."
+        )
+    st.session_state.pop("github_login", None)
+    st.rerun()
+
+
+def _github_login_panel():
+    """Login button, shown in the listener modes until the user is logged in."""
+    if st.session_state.get("github_login_error"):
+        st.error(st.session_state["github_login_error"])
+    if not GITHUB_APP_CLIENT_ID:
+        st.info("GitHub login is not set up yet.")
+    elif st.session_state.get("github_login"):
+        with st.container(border=True):
+            _github_wait_for_login()
+    elif st.button("🔑 Log in to GitHub to check the ports", type="primary"):
+        st.session_state.pop("github_login_error", None)
+        try:
+            login = _github_login_post("device/code")
+            login["interval"] = login.get("interval", 5)
+            login["next_check"] = time.time() + login["interval"]
+            login["user_code"], login["verification_uri"], login["device_code"]  # KeyError if GitHub refused
+            st.session_state["github_login"] = login
+        except (requests.RequestException, KeyError) as error:
+            print(f"GitHub login could not start: {type(error).__name__}")
+            st.session_state["github_login_error"] = "Could not start the GitHub login. Please try again."
+        st.rerun()
+
+
 # --- LISTENER PORT AVAILABILITY ---
 VALUES_REPO = "WSCSportsEngineering/mediaservices-values"
 MAX_ENDPOINTS_PER_YAML = 150
@@ -53,13 +136,17 @@ def _values_url(folder):
 
 
 @st.cache_data(ttl=60, show_spinner="Reading the listener YAMLs...")
-def _load_listener_yaml(folder):
-    """Reads one listener YAML from GitHub. Returns only ports and counts, never stream details."""
+def _load_listener_yaml(folder, token):
+    """Reads one listener YAML from GitHub. Returns only ports and counts, never stream details.
+
+    The token is part of the cache key on purpose: the cache is shared by everyone using the app,
+    so without it a user with no access to the repo would get another user's result.
+    """
     response = requests.get(
         f"https://api.github.com/repos/{VALUES_REPO}/contents/{folder}/values.yaml",
         params={"ref": "main"},
         headers={
-            "Authorization": f"Bearer {st.secrets['GITHUB_TOKEN']}",
+            "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github.raw+json",
         },
         timeout=15,
@@ -90,12 +177,12 @@ def _load_listener_yaml(folder):
     }
 
 
-def _listener_status(kind):
+def _listener_status(kind, token):
     """Free ports and remaining endpoints for each cpu or gpu listener YAML."""
     result = {}
     for cluster in LISTENER_CLUSTERS.values():
-        own = _load_listener_yaml(cluster[kind])
-        other = _load_listener_yaml(cluster["gpu" if kind == "cpu" else "cpu"])
+        own = _load_listener_yaml(cluster[kind], token)
+        other = _load_listener_yaml(cluster["gpu" if kind == "cpu" else "cpu"], token)
         # The cpu and gpu YAMLs of a cluster share one IP, so a port used in either is taken
         taken = {port for pip, port in own["ports"] + other["ports"] if pip == own["pip"]}
         free_ports = [p for p in range(own["first"], own["last"] + 1) if p not in taken]
@@ -113,6 +200,34 @@ def _listener_status(kind):
             "full_reasons": [reason for reason, left in limits.items() if left <= 0],
         }
     return result
+
+
+# --- ENDPOINT NAMES ---
+MAX_NAME_LENGTH = 32  # the chart adds a prefix, and Kubernetes rejects anything longer
+
+
+def _endpoint_names(app_name, stream_name, count):
+    """Returns (yaml name, stream file name) per endpoint, e.g. ("iihfbc1", "stream1").
+
+    A number is only added where the user didn't type one:
+      stream file "stream5" -> stream5, stream6... and iihfbc5, iihfbc6...
+      application "ligue1"  -> ligue1, or ligue1-1, ligue1-2... when there are several endpoints
+    """
+    base, digits = re.fullmatch(r"(.*?)(\d*)", stream_name, re.DOTALL).groups()
+    first = int(digits or 1)
+    # Kubernetes only accepts lowercase letters, digits and dashes. The HLS path keeps the text as typed.
+    yaml_base = re.sub(r"[^a-z0-9_-]", "", app_name.lower()).strip("-_")
+    names = []
+    for i in range(count):
+        number = str(first + i).zfill(len(digits))
+        if not yaml_base[-1:].isdigit():
+            yaml_name = f"{yaml_base}{number}"
+        elif count == 1 and not digits:
+            yaml_name = yaml_base
+        else:
+            yaml_name = f"{yaml_base}-{number}"
+        names.append((yaml_name, f"{base}{number}"))
+    return names
 
 
 # --- ENCODESPECS HELPERS ---
@@ -204,7 +319,8 @@ def _parse_mix_side(text, selectors, label, problems):
 # --- 🔄 RESET LOGIC ---
 if st.sidebar.button("Sweep 🧹 Clear All Fields"):
     for key in list(st.session_state.keys()):
-        del st.session_state[key]
+        if key != "github_token":  # stay logged in
+            del st.session_state[key]
     st.rerun()
 
 # --- 🎮 MINI GAME (TIC-TAC-TOE) ---
@@ -295,13 +411,30 @@ else:
 # --- LISTENER YAML PICKER ---
 listener = None  # stays None for the other modes, or when the YAMLs can't be read
 if app_mode in ["Listener (encoding)", "Listener"]:
-    try:
-        listener_status = _listener_status(listener_kind)
-    except Exception as error:  # never show the raw error, the app may be open to anyone with the link
-        print(f"Could not read the listener YAMLs: {type(error).__name__}: {error}")
+    listener_status = None
+    if st.session_state.get("github_token"):
+        try:
+            listener_status = _listener_status(listener_kind, st.session_state["github_token"])
+        except Exception as error:  # never show the raw error, the app may be open to anyone with the link
+            print(f"Could not read the listener YAMLs: {type(error).__name__}: {error}")
+            status_code = getattr(getattr(error, "response", None), "status_code", None)
+            if status_code == 401:
+                del st.session_state["github_token"]
+                st.session_state["github_login_error"] = "Your GitHub login expired. Please log in again."
+            elif status_code in (403, 404):
+                st.error(f"Your GitHub account can't read {VALUES_REPO}. Ask DevOps for access, or use another account.")
+            else:
+                st.error("Could not read the listener YAMLs from GitHub. Please try again in a minute.")
+            if status_code != 401 and st.button("Log out of GitHub"):
+                del st.session_state["github_token"]
+                st.rerun()
+
+    if listener_status is None:
+        if not st.session_state.get("github_token"):
+            _github_login_panel()
         st.warning(
-            "⚠️ Could not read the listener YAMLs, so ports are NOT checked. "
-            "Find a free port in the YAML yourself, and check both the cpu and the gpu file."
+            "⚠️ Ports are NOT checked. Until they are, find a free port in the YAML yourself, "
+            "and check both the cpu and the gpu file."
         )
     else:
         folders = list(listener_status)
@@ -327,8 +460,12 @@ if app_mode in ["Listener (encoding)", "Listener"]:
             info_col.markdown(f"**{info_value}**")  # st.metric cuts off the range and the IP
         if not listener["available"]:
             st.error(f"This YAML is full: {'; '.join(listener['full_reasons'])}. Choose another one.")
-        if st.button("🔄 Refresh ports", help="Ports are re-read from GitHub at most once a minute."):
+        refresh_col, logout_col, _ = st.columns([1, 1, 3])
+        if refresh_col.button("🔄 Refresh ports", help="Ports are re-read from GitHub at most once a minute."):
             _load_listener_yaml.clear()
+            st.rerun()
+        if logout_col.button("Log out of GitHub"):
+            del st.session_state["github_token"]
             st.rerun()
 
 endpoint_count = int(
@@ -804,10 +941,12 @@ with col2:
 with col3:
     st.header("3. Output Path")
     app_name = st.text_input("Application name", value="live")
-    stream_name_label = "Base stream file name" if endpoint_count > 1 else "Stream file name"
-    stream_name = st.text_input(stream_name_label, value="stream")
-    if endpoint_count > 1:
-        st.caption(f"Generated stream names: {stream_name}1 through {stream_name}{endpoint_count}")
+    # Keep this label fixed: a label that changes makes Streamlit reset what the user typed
+    stream_name = st.text_input("Stream file name", value="stream")
+    endpoint_names = _endpoint_names(app_name, stream_name, endpoint_count) if app_name and stream_name else []
+    if endpoint_names:
+        shown = [f"{yaml_name} → {app_name}/{file_name}" for yaml_name, file_name in endpoint_names]
+        st.caption("Name → path: " + (shown[0] if len(shown) == 1 else f"{shown[0]} ... {shown[-1]}"))
     
     st.divider()
     st.caption("Tagging Info")
@@ -818,6 +957,10 @@ with col3:
     missing_fields = []
     if not app_name:
         missing_fields.append("Application name")
+    if endpoint_names and not re.search("[a-zA-Z0-9]", app_name):
+        missing_fields.append("an application name with English letters or numbers")
+    elif endpoint_names and len(endpoint_names[-1][0]) > MAX_NAME_LENGTH:
+        missing_fields.append(f"a shorter application name (the YAML name can have up to {MAX_NAME_LENGTH} characters)")
     if not stream_name:
         missing_fields.append("Stream file name")
     if not tam:
@@ -876,7 +1019,7 @@ if valid_input:
         hls_preview_urls = []
 
         for i, endpoint in enumerate(endpoints):
-            endpoint_stream_name = stream_name if endpoint_count == 1 else f"{stream_name}{i + 1}"
+            endpoint_yaml_name, endpoint_stream_name = endpoint_names[i]
 
             if app_mode == "RTMP pull":
                 srt_input = endpoint["url"]
@@ -891,7 +1034,7 @@ if valid_input:
 
             yaml_lines.extend(
                 [
-                    f"- name: {endpoint_stream_name}",
+                    f"- name: {endpoint_yaml_name}",
                     info_row,
                 ]
             )
