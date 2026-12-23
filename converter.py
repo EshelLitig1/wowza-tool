@@ -1,8 +1,10 @@
 import json
 import re
 
+import requests
 import streamlit as st
 import streamlit.components.v1 as components
+import yaml
 
 st.set_page_config(page_title="Wowza Interlaced Converter", layout="wide")
 
@@ -30,6 +32,88 @@ def _ip_with_copy_button(ip: str) -> None:
         """,
         height=32,
     )
+
+
+# --- LISTENER PORT AVAILABILITY ---
+VALUES_REPO = "WSCSportsEngineering/mediaservices-values"
+MAX_ENDPOINTS_PER_YAML = 150
+# Azure allows 300 load balancer rules per cluster, shared by its cpu and gpu YAMLs.
+# See .github/lb-budget.yaml in the values repo, which also explains "reserved".
+MAX_RULES_PER_CLUSTER = 300
+LISTENER_CLUSTERS = {
+    "2": {"cpu": "wsc-ffmpeg-cpu-listeners2", "gpu": "wsc-ffmpeg-gpu-listeners2", "reserved": 2},
+    "3": {"cpu": "wsc-ffmpeg-cpu-listeners3", "gpu": "wsc-ffmpeg-gpu-listeners3", "reserved": 4},
+    # Cluster 4 is not in lb-budget.yaml yet, so its reserved count is an estimate
+    "4": {"cpu": "wsc-ffmpeg-cpu-listeners4", "gpu": "wsc-ffmpeg-gpu-listeners4", "reserved": 4},
+}
+
+
+def _values_url(folder):
+    return f"https://github.com/{VALUES_REPO}/blob/main/{folder}/values.yaml"
+
+
+@st.cache_data(ttl=60, show_spinner="Reading the listener YAMLs...")
+def _load_listener_yaml(folder):
+    """Reads one listener YAML from GitHub. Returns only ports and counts, never stream details."""
+    response = requests.get(
+        f"https://api.github.com/repos/{VALUES_REPO}/contents/{folder}/values.yaml",
+        params={"ref": "main"},
+        headers={
+            "Authorization": f"Bearer {st.secrets['GITHUB_TOKEN']}",
+            "Accept": "application/vnd.github.raw+json",
+        },
+        timeout=15,
+    )
+    response.raise_for_status()
+    text = response.content.decode("utf-8")
+    values = yaml.safe_load(text)
+    port_range = re.search(r"^#\s*Ports\s+(\d+)\s*-\s*(\d+)", text, re.MULTILINE)
+    static_ip = re.search(r"^#\s*Inbound Static IP:\s*([\d.]+)", text, re.MULTILINE)
+    if not port_range or not static_ip or not isinstance(values.get("urls"), list):
+        raise ValueError(f"{folder}: the port range, static IP or urls list is missing")
+
+    entries = values["urls"]
+    return {
+        "ip": static_ip.group(1),
+        "pip": values.get("pipName"),
+        "first": int(port_range.group(1)),
+        "last": int(port_range.group(2)),
+        "endpoints": len(entries),
+        "rules": sum(1 for e in entries for f in ("clusterportin", "clusterportintcp") if e.get(f)),
+        # The same port on a different public IP (pipName) is not a conflict
+        "ports": [
+            (e.get("pipName") or values.get("pipName"), int(e[f]))
+            for e in entries
+            for f in ("clusterportin", "clusterportintcp")
+            if e.get(f)
+        ],
+    }
+
+
+def _listener_status(kind):
+    """Free ports and remaining endpoints for each cpu or gpu listener YAML."""
+    result = {}
+    for cluster in LISTENER_CLUSTERS.values():
+        own = _load_listener_yaml(cluster[kind])
+        other = _load_listener_yaml(cluster["gpu" if kind == "cpu" else "cpu"])
+        # The cpu and gpu YAMLs of a cluster share one IP, so a port used in either is taken
+        taken = {port for pip, port in own["ports"] + other["ports"] if pip == own["pip"]}
+        free_ports = [p for p in range(own["first"], own["last"] + 1) if p not in taken]
+        limits = {
+            f"the YAML has {own['endpoints']} endpoints (max {MAX_ENDPOINTS_PER_YAML})":
+                MAX_ENDPOINTS_PER_YAML - own["endpoints"],
+            f"the cluster is at the Azure limit of {MAX_RULES_PER_CLUSTER} listeners (cpu + gpu together)":
+                MAX_RULES_PER_CLUSTER - cluster["reserved"] - own["rules"] - other["rules"],
+            "there are no free ports left in the range": len(free_ports),
+        }
+        result[cluster[kind]] = {
+            **own,
+            "free_ports": free_ports,
+            "available": max(0, min(limits.values())),
+            "full_reasons": [reason for reason, left in limits.items() if left <= 0],
+        }
+    return result
+
 
 # --- ENCODESPECS HELPERS ---
 CPU_MODES = ["Caller", "Listener"]  # CPU nodes always copy the video
@@ -204,18 +288,48 @@ if app_mode in ["Caller (encoding)", "RTMP pull"]:
     repo_urls = ["https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-gpu/values.yaml"]
 elif app_mode == "Caller":
     repo_urls = ["https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-cpu/values.yaml"]
-elif app_mode == "Listener":
-    repo_urls = [
-        "https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-cpu-listeners2/values.yaml",
-        "https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-cpu-listeners3/values.yaml",
-        "https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-cpu-listeners4/values.yaml",
-    ]
 else:
-    repo_urls = [
-        "https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-gpu-listeners2/values.yaml",
-        "https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-gpu-listeners3/values.yaml",
-        "https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-gpu-listeners4/values.yaml",
-    ]
+    listener_kind = "gpu" if app_mode == "Listener (encoding)" else "cpu"
+    repo_urls = [_values_url(cluster[listener_kind]) for cluster in LISTENER_CLUSTERS.values()]
+
+# --- LISTENER YAML PICKER ---
+listener = None  # stays None for the other modes, or when the YAMLs can't be read
+if app_mode in ["Listener (encoding)", "Listener"]:
+    try:
+        listener_status = _listener_status(listener_kind)
+    except Exception as error:  # never show the raw error, the app may be open to anyone with the link
+        print(f"Could not read the listener YAMLs: {type(error).__name__}: {error}")
+        st.warning(
+            "⚠️ Could not read the listener YAMLs, so ports are NOT checked. "
+            "Find a free port in the YAML yourself, and check both the cpu and the gpu file."
+        )
+    else:
+        folders = list(listener_status)
+        listener_folder = st.selectbox(
+            "Listener YAML",
+            folders,
+            index=next((i for i, f in enumerate(folders) if listener_status[f]["available"]), 0),
+            format_func=lambda f: f"{f} ({listener_status[f]['available'] or 'FULL, 0'} available)",
+            key=f"listener_yaml_{listener_kind}",
+        )
+        listener = listener_status[listener_folder]
+        repo_urls = [_values_url(listener_folder)]
+
+        listener_info = {
+            "Port range": f"{listener['first']}-{listener['last']}",
+            "Endpoints in use": f"{listener['endpoints']} / {MAX_ENDPOINTS_PER_YAML}",
+            "Available endpoints": listener["available"],
+            "Next available port": listener["free_ports"][0] if listener["available"] else "None",
+            "IP for the client": listener["ip"],
+        }
+        for info_col, (info_label, info_value) in zip(st.columns(5), listener_info.items()):
+            info_col.caption(info_label)
+            info_col.markdown(f"**{info_value}**")  # st.metric cuts off the range and the IP
+        if not listener["available"]:
+            st.error(f"This YAML is full: {'; '.join(listener['full_reasons'])}. Choose another one.")
+        if st.button("🔄 Refresh ports", help="Ports are re-read from GitHub at most once a minute."):
+            _load_listener_yaml.clear()
+            st.rerun()
 
 endpoint_count = int(
     st.number_input(
@@ -278,19 +392,33 @@ with col1:
                 )
                 endpoints.append({"host": input_host, "port": input_port, "passphrase": endpoint_passphrase})
     else:
-        st.info("go to the YAML URL and find the next available port from the 'clusterportin' field")
-        st.info("IP can be found in the choosen YAML")
+        if listener is None:
+            st.info("go to the YAML URL and find the next available port from the 'clusterportin' field")
+            st.info("IP can be found in the choosen YAML")
         add_passphrase = st.checkbox("Add passphrase?", value=False)
         has_static_ip = False
 
         for i in range(endpoint_count):
             container = st.expander(f"Endpoint {i + 1}", expanded=True) if endpoint_count > 1 else st.container()
             with container:
-                input_port = st.text_input(
-                    "Input Port",
-                    value=str(37301 + i),
-                    key=f"listener_input_port_{i}",
-                )
+                if listener is None:
+                    input_port = st.text_input("Input Port", value="", key=f"listener_input_port_{i}")
+                else:
+                    # Only free ports are offered, minus the ones picked for the endpoints above
+                    picked = {e["port"] for e in endpoints}
+                    options = [str(p) for p in listener["free_ports"] if str(p) not in picked]
+                    if i >= listener["available"]:
+                        options = []
+                    port_key = f"listener_port_{listener_folder}_{i}"
+                    if st.session_state.get(port_key) not in options:
+                        st.session_state.pop(port_key, None)
+                    input_port = st.selectbox(
+                        "Input Port",
+                        options,
+                        key=port_key,
+                        placeholder="No ports available",
+                        help="Only free ports are listed. Ports used in the cpu or gpu YAML of this cluster are hidden.",
+                    ) or ""
                 endpoint_passphrase = (
                     st.text_input("Passphrase", value="ch301_wsc_y84fmq1", key=f"listener_passphrase_{i}")
                     if add_passphrase
@@ -705,6 +833,10 @@ with col3:
                 missing_fields.append(f"Endpoint {i + 1} input host/IP")
             if not endpoint["port"]:
                 missing_fields.append(f"Endpoint {i + 1} input port")
+    elif listener is not None and endpoint_count > listener["available"]:
+        missing_fields.append(
+            f"a lower number of endpoints or another YAML (only {listener['available']} available in {listener_folder})"
+        )
     else:
         for i, endpoint in enumerate(endpoints):
             if not endpoint["port"]:
