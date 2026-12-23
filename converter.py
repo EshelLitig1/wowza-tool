@@ -1,13 +1,8 @@
-import io
 import json
 import re
-import tarfile
-import time
 
-import requests
 import streamlit as st
 import streamlit.components.v1 as components
-import yaml
 
 st.set_page_config(page_title="Wowza Interlaced Converter", layout="wide")
 
@@ -36,233 +31,31 @@ def _ip_with_copy_button(ip: str) -> None:
         height=32,
     )
 
-
-# --- GITHUB LOGIN ---
-# Client ID of the GitHub App used for the login (device flow). It is not a secret.
-# Never put a client secret or a token in this file, the repo is public.
-GITHUB_APP_CLIENT_ID = "Iv23lizEavLP34y8Fq5o"
-
-
-def _github_login_post(path, **data):
-    response = requests.post(
-        f"https://github.com/login/{path}",
-        data={"client_id": GITHUB_APP_CLIENT_ID, **data},
-        headers={"Accept": "application/json"},
-        timeout=15,
-    )
-    response.raise_for_status()
-    return response.json()
-
-
-@st.fragment(run_every=2)
-def _github_wait_for_login():
-    """Shows the one-time code, and checks in the background if the user approved it."""
-    login = st.session_state.get("github_login")
-    if not login:
-        return
-    st.markdown("**1.** Copy this code")
-    st.code(login["user_code"], language="text")
-    st.markdown("**2.** Open GitHub, paste the code and approve. This page continues by itself.")
-    st.link_button("Open GitHub", login["verification_uri"], type="primary")
-    if st.button("Cancel login"):
-        st.session_state.pop("github_login", None)
-        st.rerun()
-
-    if time.time() < login["next_check"]:
-        return
-    try:
-        result = _github_login_post(
-            "oauth/access_token",
-            device_code=login["device_code"],
-            grant_type="urn:ietf:params:oauth:grant-type:device_code",
-        )
-    except requests.RequestException:
-        result = {"error": "authorization_pending"}  # network hiccup, try again on the next check
-    if result.get("access_token"):
-        st.session_state["github_token"] = result["access_token"]
-    elif result.get("error") in ("authorization_pending", "slow_down"):
-        if result["error"] == "slow_down":
-            login["interval"] = max(result.get("interval", 0), login["interval"] + 5)
-        login["next_check"] = time.time() + login["interval"]
-        return
-    else:
-        print(f"GitHub login failed: {result.get('error')}")
-        st.session_state["github_login_error"] = (
-            "The login was cancelled on GitHub."
-            if result.get("error") == "access_denied"
-            else "The code expired or the login failed. Please try again."
-        )
-    st.session_state.pop("github_login", None)
-    st.rerun()
-
-
-def _github_login_panel():
-    """Login button, shown until the user is logged in."""
-    if st.session_state.get("github_login_error"):
-        st.error(st.session_state["github_login_error"])
-    if not GITHUB_APP_CLIENT_ID:
-        st.info("GitHub login is not set up yet.")
-    elif st.session_state.get("github_login"):
-        with st.container(border=True):
-            _github_wait_for_login()
-    elif st.button("🔑 Log in to GitHub to check ports and names", type="primary"):
-        st.session_state.pop("github_login_error", None)
-        try:
-            login = _github_login_post("device/code")
-            login["interval"] = login.get("interval", 5)
-            login["next_check"] = time.time() + login["interval"]
-            login["user_code"], login["verification_uri"], login["device_code"]  # KeyError if GitHub refused
-            st.session_state["github_login"] = login
-        except (requests.RequestException, KeyError) as error:
-            print(f"GitHub login could not start: {type(error).__name__}")
-            st.session_state["github_login_error"] = "Could not start the GitHub login. Please try again."
-        st.rerun()
-
-
-# --- LISTENER PORT AVAILABILITY ---
-VALUES_REPO = "WSCSportsEngineering/mediaservices-values"
-MAX_ENDPOINTS_PER_YAML = 150
-# Azure allows 300 load balancer rules per cluster, shared by its cpu and gpu YAMLs.
-# See .github/lb-budget.yaml in the values repo, which also explains "reserved".
-MAX_RULES_PER_CLUSTER = 300
-LISTENER_CLUSTERS = {
-    "2": {"cpu": "wsc-ffmpeg-cpu-listeners2", "gpu": "wsc-ffmpeg-gpu-listeners2", "reserved": 2},
-    "3": {"cpu": "wsc-ffmpeg-cpu-listeners3", "gpu": "wsc-ffmpeg-gpu-listeners3", "reserved": 4},
-    # Cluster 4 is not in lb-budget.yaml yet, so its reserved count is an estimate
-    "4": {"cpu": "wsc-ffmpeg-cpu-listeners4", "gpu": "wsc-ffmpeg-gpu-listeners4", "reserved": 4},
-}
-
-
-def _values_url(folder):
-    return f"https://github.com/{VALUES_REPO}/blob/main/{folder}/values.yaml"
-
-
-@st.cache_data(ttl=60, show_spinner="Reading the listener YAMLs...")
-def _load_listener_yaml(folder, token):
-    """Reads one listener YAML from GitHub. Returns only ports and counts, never stream details.
-
-    The token is part of the cache key on purpose: the cache is shared by everyone using the app,
-    so without it a user with no access to the repo would get another user's result.
-    """
-    response = requests.get(
-        f"https://api.github.com/repos/{VALUES_REPO}/contents/{folder}/values.yaml",
-        params={"ref": "main"},
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github.raw+json",
-        },
-        timeout=15,
-    )
-    response.raise_for_status()
-    text = response.content.decode("utf-8")
-    values = yaml.safe_load(text)
-    port_range = re.search(r"^#\s*Ports\s+(\d+)\s*-\s*(\d+)", text, re.MULTILINE)
-    static_ip = re.search(r"^#\s*Inbound Static IP:\s*([\d.]+)", text, re.MULTILINE)
-    if not port_range or not static_ip or not isinstance(values.get("urls"), list):
-        raise ValueError(f"{folder}: the port range, static IP or urls list is missing")
-
-    entries = values["urls"]
-    return {
-        "ip": static_ip.group(1),
-        "pip": values.get("pipName"),
-        "first": int(port_range.group(1)),
-        "last": int(port_range.group(2)),
-        "endpoints": len(entries),
-        "rules": sum(1 for e in entries for f in ("clusterportin", "clusterportintcp") if e.get(f)),
-        # The same port on a different public IP (pipName) is not a conflict
-        "ports": [
-            (e.get("pipName") or values.get("pipName"), int(e[f]))
-            for e in entries
-            for f in ("clusterportin", "clusterportintcp")
-            if e.get(f)
-        ],
-    }
-
-
-def _listener_status(kind, token):
-    """Free ports and remaining endpoints for each cpu or gpu listener YAML."""
-    result = {}
-    for cluster in LISTENER_CLUSTERS.values():
-        own = _load_listener_yaml(cluster[kind], token)
-        other = _load_listener_yaml(cluster["gpu" if kind == "cpu" else "cpu"], token)
-        # The cpu and gpu YAMLs of a cluster share one IP, so a port used in either is taken
-        taken = {port for pip, port in own["ports"] + other["ports"] if pip == own["pip"]}
-        free_ports = [p for p in range(own["first"], own["last"] + 1) if p not in taken]
-        limits = {
-            f"the YAML has {own['endpoints']} endpoints (max {MAX_ENDPOINTS_PER_YAML})":
-                MAX_ENDPOINTS_PER_YAML - own["endpoints"],
-            f"the cluster is at the Azure limit of {MAX_RULES_PER_CLUSTER} listeners (cpu + gpu together)":
-                MAX_RULES_PER_CLUSTER - cluster["reserved"] - own["rules"] - other["rules"],
-            "there are no free ports left in the range": len(free_ports),
-        }
-        result[cluster[kind]] = {
-            **own,
-            "free_ports": free_ports,
-            "available": max(0, min(limits.values())),
-            "full_reasons": [reason for reason, left in limits.items() if left <= 0],
-        }
-    return result
-
-
 # --- ENDPOINT NAMES ---
 MAX_NAME_LENGTH = 32  # the chart adds a prefix, and Kubernetes rejects anything longer
 
 
-@st.cache_data(ttl=60, show_spinner="Reading the names already in use...")
-def _load_used_names(token):
-    """Names and HLS paths used in all the YAMLs of the repo. The token is in the cache key on purpose."""
-    response = requests.get(
-        f"https://api.github.com/repos/{VALUES_REPO}/tarball/main",
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=30,
-    )
-    response.raise_for_status()
-    names, paths = set(), set()
-    with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as archive:
-        for member in archive:
-            if member.isfile() and re.fullmatch(r"[^/]+/wsc-ffmpeg-[^/]+/values\.yaml", member.name):
-                text = archive.extractfile(member).read().decode("utf-8")
-                # Plain text search, parsing thousands of entries as YAML takes too long
-                names.update(re.findall(r"""^\s*(?:-\s+)?name:\s*["']?([^\s"'#]+)""", text, re.MULTILINE))
-                paths.update(re.findall(r"""^\s*(?:-\s+)?outputhls_path:\s*["']?([^\s"'#]+)""", text, re.MULTILINE))
-    if not names:
-        raise ValueError("no names found in the values repo")
-    # Kubernetes sees "_" as "-", so both count as the same name
-    return {n.lower().replace("_", "-") for n in names}, {p.lower().strip("/") for p in paths}
-
-
-def _endpoint_names(app_name, stream_name, count, used_names=frozenset(), used_paths=frozenset()):
+def _endpoint_names(app_name, stream_name, count):
     """Returns (yaml name, stream file name) per endpoint, e.g. ("iihfbc1", "stream1").
 
-    A number is only added where the user didn't type one, and it continues after the last one in use:
+    A number is only added where the user didn't type one:
       stream file "stream5" -> stream5, stream6... and iihfbc5, iihfbc6...
-      application "ligue1"  -> ligue1, then ligue1-2, ligue1-3...
+      application "ligue1"  -> ligue1, or ligue1-1, ligue1-2... when there are several endpoints
     """
     base, digits = re.fullmatch(r"(.*?)(\d*)", stream_name, re.DOTALL).groups()
+    first = int(digits or 1)
     # Kubernetes only accepts lowercase letters, digits and dashes. The HLS path keeps the text as typed.
     yaml_base = re.sub(r"[^a-z0-9_-]", "", app_name.lower()).strip("-_")
-    separator = "-" if yaml_base[-1:].isdigit() else ""
-
-    if digits:
-        first = int(digits)
-    else:
-        # Up to 4 digits, so an ID or a date in a name isn't taken for a counter
-        app = yaml_base.replace("_", "-")
-        # Streams migrated from Wowza are named "<application>-<stream>", e.g. tubi-tubi12
-        prefixes = {app + separator, f"{app}-{app}", f"{app}-{base.lower()}"}
-        name_pattern = re.compile(f"(?:{'|'.join(map(re.escape, prefixes))})" + r"(\d{1,4})")
-        path_pattern = re.compile(re.escape(f"hls/{app_name}/{base}".lower()) + r"(\d{1,4})")
-        used = [int(m.group(1)) for n in used_names if (m := name_pattern.fullmatch(n))]
-        used += [int(m.group(1)) for p in used_paths if (m := path_pattern.fullmatch(p))]
-        if separator and yaml_base.replace("_", "-") in used_names:
-            used.append(1)  # "ligue1" itself is the first one
-        first = max(used, default=0) + 1
-
     names = []
     for i in range(count):
         number = str(first + i).zfill(len(digits))
-        plain = separator and not digits and count == 1 and first == 1
-        names.append((yaml_base if plain else f"{yaml_base}{separator}{number}", f"{base}{number}"))
+        if not yaml_base[-1:].isdigit():
+            yaml_name = f"{yaml_base}{number}"
+        elif count == 1 and not digits:
+            yaml_name = yaml_base
+        else:
+            yaml_name = f"{yaml_base}-{number}"
+        names.append((yaml_name, f"{base}{number}"))
     return names
 
 
@@ -355,8 +148,7 @@ def _parse_mix_side(text, selectors, label, problems):
 # --- 🔄 RESET LOGIC ---
 if st.sidebar.button("Sweep 🧹 Clear All Fields"):
     for key in list(st.session_state.keys()):
-        if key != "github_token":  # stay logged in
-            del st.session_state[key]
+        del st.session_state[key]
     st.rerun()
 
 # --- 🎮 MINI GAME (TIC-TAC-TOE) ---
@@ -440,72 +232,18 @@ if app_mode in ["Caller (encoding)", "RTMP pull"]:
     repo_urls = ["https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-gpu/values.yaml"]
 elif app_mode == "Caller":
     repo_urls = ["https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-cpu/values.yaml"]
+elif app_mode == "Listener":
+    repo_urls = [
+        "https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-cpu-listeners2/values.yaml",
+        "https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-cpu-listeners3/values.yaml",
+        "https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-cpu-listeners4/values.yaml",
+    ]
 else:
-    listener_kind = "gpu" if app_mode == "Listener (encoding)" else "cpu"
-    repo_urls = [_values_url(cluster[listener_kind]) for cluster in LISTENER_CLUSTERS.values()]
-
-# --- LISTENER YAML PICKER ---
-listener = None  # stays None for the other modes, or when the YAMLs can't be read
-if app_mode in ["Listener (encoding)", "Listener"]:
-    listener_status = None
-    if st.session_state.get("github_token"):
-        try:
-            listener_status = _listener_status(listener_kind, st.session_state["github_token"])
-        except Exception as error:  # never show the raw error, the app may be open to anyone with the link
-            print(f"Could not read the listener YAMLs: {type(error).__name__}: {error}")
-            status_code = getattr(getattr(error, "response", None), "status_code", None)
-            if status_code == 401:
-                del st.session_state["github_token"]
-                st.session_state["github_login_error"] = "Your GitHub login expired. Please log in again."
-            elif status_code in (403, 404):
-                st.error(f"Your GitHub account can't read {VALUES_REPO}. Ask DevOps for access, or use another account.")
-            else:
-                st.error("Could not read the listener YAMLs from GitHub. Please try again in a minute.")
-            if status_code != 401 and st.button("Log out of GitHub"):
-                del st.session_state["github_token"]
-                st.rerun()
-
-    if listener_status is None:
-        if not st.session_state.get("github_token"):
-            _github_login_panel()
-        st.warning(
-            "⚠️ Ports are NOT checked. Until they are, find a free port in the YAML yourself, "
-            "and check both the cpu and the gpu file."
-        )
-    else:
-        folders = list(listener_status)
-        listener_folder = st.selectbox(
-            "Listener YAML",
-            folders,
-            index=next((i for i, f in enumerate(folders) if listener_status[f]["available"]), 0),
-            format_func=lambda f: f"{f} ({listener_status[f]['available'] or 'FULL, 0'} available)",
-            key=f"listener_yaml_{listener_kind}",
-        )
-        listener = listener_status[listener_folder]
-        repo_urls = [_values_url(listener_folder)]
-
-        listener_info = {
-            "Port range": f"{listener['first']}-{listener['last']}",
-            "Endpoints in use": f"{listener['endpoints']} / {MAX_ENDPOINTS_PER_YAML}",
-            "Available endpoints": listener["available"],
-            "Next available port": listener["free_ports"][0] if listener["available"] else "None",
-            "IP for the client": listener["ip"],
-        }
-        for info_col, (info_label, info_value) in zip(st.columns(5), listener_info.items()):
-            info_col.caption(info_label)
-            info_col.markdown(f"**{info_value}**")  # st.metric cuts off the range and the IP
-        if not listener["available"]:
-            st.error(f"This YAML is full: {'; '.join(listener['full_reasons'])}. Choose another one.")
-        refresh_col, logout_col, _ = st.columns([1, 1, 3])
-        if refresh_col.button("🔄 Refresh ports", help="Ports are re-read from GitHub at most once a minute."):
-            _load_listener_yaml.clear()
-            _load_used_names.clear()
-            st.rerun()
-        if logout_col.button("Log out of GitHub"):
-            del st.session_state["github_token"]
-            st.rerun()
-elif not st.session_state.get("github_token"):
-    _github_login_panel()
+    repo_urls = [
+        "https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-gpu-listeners2/values.yaml",
+        "https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-gpu-listeners3/values.yaml",
+        "https://github.com/WSCSportsEngineering/mediaservices-values/blob/main/wsc-ffmpeg-gpu-listeners4/values.yaml",
+    ]
 
 endpoint_count = int(
     st.number_input(
@@ -568,33 +306,19 @@ with col1:
                 )
                 endpoints.append({"host": input_host, "port": input_port, "passphrase": endpoint_passphrase})
     else:
-        if listener is None:
-            st.info("go to the YAML URL and find the next available port from the 'clusterportin' field")
-            st.info("IP can be found in the choosen YAML")
+        st.info("go to the YAML URL and find the next available port from the 'clusterportin' field")
+        st.info("IP can be found in the choosen YAML")
         add_passphrase = st.checkbox("Add passphrase?", value=False)
         has_static_ip = False
 
         for i in range(endpoint_count):
             container = st.expander(f"Endpoint {i + 1}", expanded=True) if endpoint_count > 1 else st.container()
             with container:
-                if listener is None:
-                    input_port = st.text_input("Input Port", value="", key=f"listener_input_port_{i}")
-                else:
-                    # Only free ports are offered, minus the ones picked for the endpoints above
-                    picked = {e["port"] for e in endpoints}
-                    options = [str(p) for p in listener["free_ports"] if str(p) not in picked]
-                    if i >= listener["available"]:
-                        options = []
-                    port_key = f"listener_port_{listener_folder}_{i}"
-                    if st.session_state.get(port_key) not in options:
-                        st.session_state.pop(port_key, None)
-                    input_port = st.selectbox(
-                        "Input Port",
-                        options,
-                        key=port_key,
-                        placeholder="No ports available",
-                        help="Only free ports are listed. Ports used in the cpu or gpu YAML of this cluster are hidden.",
-                    ) or ""
+                input_port = st.text_input(
+                    "Input Port",
+                    value=str(37301 + i),
+                    key=f"listener_input_port_{i}",
+                )
                 endpoint_passphrase = (
                     st.text_input("Passphrase", value="ch301_wsc_y84fmq1", key=f"listener_passphrase_{i}")
                     if add_passphrase
@@ -982,30 +706,7 @@ with col3:
     app_name = st.text_input("Application name", value="live")
     # Keep this label fixed: a label that changes makes Streamlit reset what the user typed
     stream_name = st.text_input("Stream file name", value="stream")
-    endpoint_names = []
-    if app_name and stream_name:
-        used_names, used_paths = set(), set()
-        names_checked = False
-        if st.session_state.get("github_token"):
-            try:
-                used_names, used_paths = _load_used_names(st.session_state["github_token"])
-                names_checked = True
-            except Exception as error:
-                print(f"Could not read the used names: {type(error).__name__}: {error}")
-                if getattr(getattr(error, "response", None), "status_code", None) == 401:
-                    del st.session_state["github_token"]
-                    st.session_state["github_login_error"] = "Your GitHub login expired. Please log in again."
-                    st.rerun()
-        endpoint_names = _endpoint_names(app_name, stream_name, endpoint_count, used_names, used_paths)
-        taken = [
-            yaml_name
-            for yaml_name, file_name in endpoint_names
-            if yaml_name.replace("_", "-") in used_names or f"hls/{app_name}/{file_name}".lower() in used_paths
-        ]
-        if taken:
-            st.warning(f"⚠️ Name or path already in use: {', '.join(taken)}. Only continue to edit an existing stream.")
-        if not names_checked:
-            st.caption("⚠️ Existing names are NOT checked, the numbers may already be in use.")
+    endpoint_names = _endpoint_names(app_name, stream_name, endpoint_count) if app_name and stream_name else []
     if endpoint_names:
         shown = [f"{yaml_name} → {app_name}/{file_name}" for yaml_name, file_name in endpoint_names]
         st.caption("Name → path: " + (shown[0] if len(shown) == 1 else f"{shown[0]} ... {shown[-1]}"))
@@ -1038,10 +739,6 @@ with col3:
                 missing_fields.append(f"Endpoint {i + 1} input host/IP")
             if not endpoint["port"]:
                 missing_fields.append(f"Endpoint {i + 1} input port")
-    elif listener is not None and endpoint_count > listener["available"]:
-        missing_fields.append(
-            f"a lower number of endpoints or another YAML (only {listener['available']} available in {listener_folder})"
-        )
     else:
         for i, endpoint in enumerate(endpoints):
             if not endpoint["port"]:
