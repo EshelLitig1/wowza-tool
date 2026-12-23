@@ -1,5 +1,7 @@
+import io
 import json
 import re
+import tarfile
 import time
 
 import requests
@@ -38,7 +40,7 @@ def _ip_with_copy_button(ip: str) -> None:
 # --- GITHUB LOGIN ---
 # Client ID of the GitHub App used for the login (device flow). It is not a secret.
 # Never put a client secret or a token in this file, the repo is public.
-GITHUB_APP_CLIENT_ID = ""
+GITHUB_APP_CLIENT_ID = "Iv23lizEavLP34y8Fq5o"
 
 
 def _github_login_post(path, **data):
@@ -95,7 +97,7 @@ def _github_wait_for_login():
 
 
 def _github_login_panel():
-    """Login button, shown in the listener modes until the user is logged in."""
+    """Login button, shown until the user is logged in."""
     if st.session_state.get("github_login_error"):
         st.error(st.session_state["github_login_error"])
     if not GITHUB_APP_CLIENT_ID:
@@ -103,7 +105,7 @@ def _github_login_panel():
     elif st.session_state.get("github_login"):
         with st.container(border=True):
             _github_wait_for_login()
-    elif st.button("🔑 Log in to GitHub to check the ports", type="primary"):
+    elif st.button("🔑 Log in to GitHub to check ports and names", type="primary"):
         st.session_state.pop("github_login_error", None)
         try:
             login = _github_login_post("device/code")
@@ -206,27 +208,61 @@ def _listener_status(kind, token):
 MAX_NAME_LENGTH = 32  # the chart adds a prefix, and Kubernetes rejects anything longer
 
 
-def _endpoint_names(app_name, stream_name, count):
+@st.cache_data(ttl=60, show_spinner="Reading the names already in use...")
+def _load_used_names(token):
+    """Names and HLS paths used in all the YAMLs of the repo. The token is in the cache key on purpose."""
+    response = requests.get(
+        f"https://api.github.com/repos/{VALUES_REPO}/tarball/main",
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=30,
+    )
+    response.raise_for_status()
+    names, paths = set(), set()
+    with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as archive:
+        for member in archive:
+            if member.isfile() and re.fullmatch(r"[^/]+/wsc-ffmpeg-[^/]+/values\.yaml", member.name):
+                text = archive.extractfile(member).read().decode("utf-8")
+                # Plain text search, parsing thousands of entries as YAML takes too long
+                names.update(re.findall(r"""^\s*(?:-\s+)?name:\s*["']?([^\s"'#]+)""", text, re.MULTILINE))
+                paths.update(re.findall(r"""^\s*(?:-\s+)?outputhls_path:\s*["']?([^\s"'#]+)""", text, re.MULTILINE))
+    if not names:
+        raise ValueError("no names found in the values repo")
+    # Kubernetes sees "_" as "-", so both count as the same name
+    return {n.lower().replace("_", "-") for n in names}, {p.lower().strip("/") for p in paths}
+
+
+def _endpoint_names(app_name, stream_name, count, used_names=frozenset(), used_paths=frozenset()):
     """Returns (yaml name, stream file name) per endpoint, e.g. ("iihfbc1", "stream1").
 
-    A number is only added where the user didn't type one:
+    A number is only added where the user didn't type one, and it continues after the last one in use:
       stream file "stream5" -> stream5, stream6... and iihfbc5, iihfbc6...
-      application "ligue1"  -> ligue1, or ligue1-1, ligue1-2... when there are several endpoints
+      application "ligue1"  -> ligue1, then ligue1-2, ligue1-3...
     """
     base, digits = re.fullmatch(r"(.*?)(\d*)", stream_name, re.DOTALL).groups()
-    first = int(digits or 1)
     # Kubernetes only accepts lowercase letters, digits and dashes. The HLS path keeps the text as typed.
     yaml_base = re.sub(r"[^a-z0-9_-]", "", app_name.lower()).strip("-_")
+    separator = "-" if yaml_base[-1:].isdigit() else ""
+
+    if digits:
+        first = int(digits)
+    else:
+        # Up to 4 digits, so an ID or a date in a name isn't taken for a counter
+        app = yaml_base.replace("_", "-")
+        # Streams migrated from Wowza are named "<application>-<stream>", e.g. tubi-tubi12
+        prefixes = {app + separator, f"{app}-{app}", f"{app}-{base.lower()}"}
+        name_pattern = re.compile(f"(?:{'|'.join(map(re.escape, prefixes))})" + r"(\d{1,4})")
+        path_pattern = re.compile(re.escape(f"hls/{app_name}/{base}".lower()) + r"(\d{1,4})")
+        used = [int(m.group(1)) for n in used_names if (m := name_pattern.fullmatch(n))]
+        used += [int(m.group(1)) for p in used_paths if (m := path_pattern.fullmatch(p))]
+        if separator and yaml_base.replace("_", "-") in used_names:
+            used.append(1)  # "ligue1" itself is the first one
+        first = max(used, default=0) + 1
+
     names = []
     for i in range(count):
         number = str(first + i).zfill(len(digits))
-        if not yaml_base[-1:].isdigit():
-            yaml_name = f"{yaml_base}{number}"
-        elif count == 1 and not digits:
-            yaml_name = yaml_base
-        else:
-            yaml_name = f"{yaml_base}-{number}"
-        names.append((yaml_name, f"{base}{number}"))
+        plain = separator and not digits and count == 1 and first == 1
+        names.append((yaml_base if plain else f"{yaml_base}{separator}{number}", f"{base}{number}"))
     return names
 
 
@@ -463,10 +499,13 @@ if app_mode in ["Listener (encoding)", "Listener"]:
         refresh_col, logout_col, _ = st.columns([1, 1, 3])
         if refresh_col.button("🔄 Refresh ports", help="Ports are re-read from GitHub at most once a minute."):
             _load_listener_yaml.clear()
+            _load_used_names.clear()
             st.rerun()
         if logout_col.button("Log out of GitHub"):
             del st.session_state["github_token"]
             st.rerun()
+elif not st.session_state.get("github_token"):
+    _github_login_panel()
 
 endpoint_count = int(
     st.number_input(
@@ -943,7 +982,30 @@ with col3:
     app_name = st.text_input("Application name", value="live")
     # Keep this label fixed: a label that changes makes Streamlit reset what the user typed
     stream_name = st.text_input("Stream file name", value="stream")
-    endpoint_names = _endpoint_names(app_name, stream_name, endpoint_count) if app_name and stream_name else []
+    endpoint_names = []
+    if app_name and stream_name:
+        used_names, used_paths = set(), set()
+        names_checked = False
+        if st.session_state.get("github_token"):
+            try:
+                used_names, used_paths = _load_used_names(st.session_state["github_token"])
+                names_checked = True
+            except Exception as error:
+                print(f"Could not read the used names: {type(error).__name__}: {error}")
+                if getattr(getattr(error, "response", None), "status_code", None) == 401:
+                    del st.session_state["github_token"]
+                    st.session_state["github_login_error"] = "Your GitHub login expired. Please log in again."
+                    st.rerun()
+        endpoint_names = _endpoint_names(app_name, stream_name, endpoint_count, used_names, used_paths)
+        taken = [
+            yaml_name
+            for yaml_name, file_name in endpoint_names
+            if yaml_name.replace("_", "-") in used_names or f"hls/{app_name}/{file_name}".lower() in used_paths
+        ]
+        if taken:
+            st.warning(f"⚠️ Name or path already in use: {', '.join(taken)}. Only continue to edit an existing stream.")
+        if not names_checked:
+            st.caption("⚠️ Existing names are NOT checked, the numbers may already be in use.")
     if endpoint_names:
         shown = [f"{yaml_name} → {app_name}/{file_name}" for yaml_name, file_name in endpoint_names]
         st.caption("Name → path: " + (shown[0] if len(shown) == 1 else f"{shown[0]} ... {shown[-1]}"))
